@@ -1,0 +1,95 @@
+"""Turns a 3D ball track into hits, bounces, line calls and score."""
+import numpy as np
+from config import *
+
+class Score:
+    def __init__(self): self.points, self.games = {"A":0, "B":0}, {"A":0, "B":0}
+    def add(self, p):
+        self.points[p] += 1
+        other = "B" if p == "A" else "A"
+        if self.points[p] >= 4 and self.points[p] - self.points[other] >= 2:
+            self.games[p] += 1
+            self.points = {"A":0, "B":0}
+    def text(self):
+        a, b = self.points["A"], self.points["B"]
+        names = ["0","15","30","40"]
+        if a >= 3 and b >= 3:
+            pts = "DEUCE" if a == b else f"ADV {'A' if a > b else 'B'}"
+        else:
+            pts = f"{names[a]}-{names[b]}"
+        return f"Games A {self.games['A']} B {self.games['B']} | {pts}"
+
+class Referee:
+    def __init__(self):
+        self.score, self.events, self.faults, self.gap = Score(), [], 0, 0
+        self.reset()
+
+    def reset(self):
+        self.track, self.dir, self.shots, self.bounces = [], 0, 0, 0
+        self.over, self.hit_x, self.last_bounce = False, 0, -99
+
+    def emit(self, frame, call, pos, winner=None):
+        if winner:
+            self.score.add(winner)
+            self.over, self.faults = True, 0
+        self.events.append(dict(frame=frame, call=call, x=round(pos[0],2), y=round(pos[1],2),
+                                winner=winner, score=self.score.text()))
+
+    def update(self, frame, pos):
+        if pos is None:
+            self.gap += 1
+            if self.gap == FPS // 2: self.reset()
+            return
+        self.gap = 0
+        t = self.track
+        t.append((frame / FPS, *pos))
+        if self.over or len(t) < 4: return
+        v = (t[-1][2] - t[-4][2]) / (t[-1][0] - t[-4][0])
+        if abs(v) > 6 and np.sign(v) != self.dir:          # racket hit
+            self.dir, self.shots, self.bounces = np.sign(v), self.shots + 1, 0
+            self.hit_x = t[-4][1]
+        if len(t) >= 9 and self.dir:
+            i = len(t) - 5
+            z = [p[3] for p in t[-9:]]
+            if t[i][3] == min(z) and z[4] < 0.35 and i - self.last_bounce > 8:
+                self.last_bounce = i
+                self.bounce(frame, *self.locate(i))
+
+    def locate(self, i):
+        """Sub-frame bounce point: intersect the falling and rising arcs."""
+        def fit(pts):
+            a = np.array(pts)
+            return a, np.polyfit(a[:,0], a[:,3] + G*a[:,0]**2/2, 1)
+        before, p = fit(self.track[i-4:i])
+        _, q = fit(self.track[i+1:i+5])
+        tb = self.track[i][0]
+        if abs(p[0] - q[0]) > 1e-6:
+            tb = np.clip((q[1]-p[1]) / (p[0]-q[0]), tb - 1.5/FPS, tb + 1.5/FPS)
+        return tuple(np.polyval(np.polyfit(before[:,0], before[:,k], 1), tb) for k in (1, 2))
+
+    def bounce(self, frame, x, y):
+        hitter = "A" if self.dir > 0 else "B"
+        receiver = "B" if hitter == "A" else "A"
+        self.bounces += 1
+        if self.bounces == 2:
+            return self.emit(frame, "DOUBLE BOUNCE", (x, y), hitter)
+        r = BALL_R
+        depth = (y - NET) * self.dir                       # distance past the net
+        if depth < 0:
+            call, good = "NET", False
+        elif self.shots == 1:                              # serve: diagonal service box
+            half = (WIDTH/2 - r <= x <= WIDTH + r) if self.hit_x < WIDTH/2 else (-r <= x <= WIDTH/2 + r)
+            call, good = "SERVE", half and depth <= SERVICE + r
+        else:
+            call, good = "BALL", -r <= x <= WIDTH + r and depth <= NET + r
+        if good:
+            self.emit(frame, f"{call} IN", (x, y))
+        elif self.shots == 1:
+            self.faults += 1
+            if self.faults == 2:
+                self.emit(frame, "DOUBLE FAULT", (x, y), receiver)
+            else:
+                self.emit(frame, "FAULT", (x, y))
+                self.over = True
+        else:
+            self.emit(frame, "NET" if call == "NET" else "OUT", (x, y), receiver)
